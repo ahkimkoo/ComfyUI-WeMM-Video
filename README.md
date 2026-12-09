@@ -87,7 +87,9 @@ fetched from Hugging Face and stored under ComfyUI's models directory:
   must all be present, otherwise the run fails with a clear "Incomplete WeMM download" error.
 
 You can pre-download a model by pointing `huggingface_hub` at the corresponding repo, or by
-running the node once and letting it download.
+running the node once and letting it download. If `huggingface.co` is unreachable from your
+network, the downloader automatically retries once via the public mirror `hf-mirror.com`
+(an explicit `HF_ENDPOINT` or `HF_HUB_OFFLINE=1` is respected and never overridden).
 
 ## BF16 & FP8 usage
 
@@ -305,7 +307,9 @@ ComfyUI 自定义节点，用于 [腾讯 WeMM-Video](https://github.com/Tencent/
 模型懒加载：第一次用到某个模型时从 Hugging Face 拉取，存放在
 `<ComfyUI>/models/omni/<ModelName>/`。BF16 下载完整仓库；GGUF 只下载 `*.gguf`，且
 `language.gguf`、`mmproj.gguf`、`audio.gguf` 三个文件必须齐全，否则报
-"Incomplete WeMM download" 错误。
+"Incomplete WeMM download" 错误。若你的网络无法访问 `huggingface.co`，下载器会自动
+经公共镜像 `hf-mirror.com` 重试一次（显式设置的 `HF_ENDPOINT` 或 `HF_HUB_OFFLINE=1`
+会被尊重，不会被覆盖）。
 
 ### BF16 / FP8 用法
 

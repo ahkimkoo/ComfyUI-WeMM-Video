@@ -1,6 +1,14 @@
 import json
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
+
 import model_manager as mm
+
+def _complete_bf16(d, n_shards=2):
+    (d / "config.json").write_text("{}")
+    _write_index(d, n_shards)
+    for i in range(1, n_shards + 1):
+        (d / f"model-{i:05d}-of-{n_shards:05d}.safetensors").write_text("x")
 
 def _write_index(d, n_shards):
     (d / "model.safetensors.index.json").write_text(json.dumps({
@@ -106,3 +114,81 @@ def test_ensure_downloaded_raises_on_incomplete(omni, monkeypatch):
     monkeypatch.setattr(mm, "snapshot_download", lambda **kw: d)  # creates nothing
     with pytest.raises(RuntimeError, match="Incomplete WeMM download"):
         mm.ensure_downloaded("WeMM-Video-9B-GGUF")
+
+# --- hf-mirror fallback ---------------------------------------------------
+
+def test_fallback_retries_mirror_on_network_error(omni, monkeypatch):
+    d = omni / "WeMM-Video-2B"; d.mkdir(parents=True)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    calls = []
+    def fake(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise LocalEntryNotFoundError("Got: ConnectError: Network is unreachable")
+        _complete_bf16(d)
+        return d
+    monkeypatch.setattr(mm, "snapshot_download", fake)
+    assert mm.ensure_downloaded("WeMM-Video-2B") == d
+    assert len(calls) == 2
+    assert "endpoint" not in calls[0]
+    assert calls[1]["endpoint"] == mm.HF_MIRROR_ENDPOINT
+
+def test_fallback_skipped_when_endpoint_explicitly_set(omni, monkeypatch):
+    d = omni / "WeMM-Video-2B"; d.mkdir(parents=True)
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    calls = []
+    def fake(**kw):
+        calls.append(kw)
+        raise LocalEntryNotFoundError("Got: ConnectError: Network is unreachable")
+    monkeypatch.setattr(mm, "snapshot_download", fake)
+    with pytest.raises(LocalEntryNotFoundError):
+        mm.ensure_downloaded("WeMM-Video-2B")
+    assert len(calls) == 1
+
+def test_fallback_skipped_in_offline_mode(omni, monkeypatch):
+    d = omni / "WeMM-Video-2B"; d.mkdir(parents=True)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    calls = []
+    def fake(**kw):
+        calls.append(kw)
+        raise LocalEntryNotFoundError("outgoing traffic has been disabled")
+    monkeypatch.setattr(mm, "snapshot_download", fake)
+    with pytest.raises(LocalEntryNotFoundError):
+        mm.ensure_downloaded("WeMM-Video-2B")
+    assert len(calls) == 1
+
+def test_fallback_retries_mirror_on_partial_local_dir(omni, monkeypatch):
+    # Hub returns an existing non-empty local_dir without raising when the
+    # API is unreachable; the incomplete result must trigger the mirror retry.
+    d = omni / "WeMM-Video-2B"; d.mkdir(parents=True)
+    (d / "config.json").write_text("{}")
+    _write_index(d, 2)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    calls = []
+    def fake(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return d  # partial: shards missing, no raise
+        (d / "model-00001-of-00002.safetensors").write_text("x")
+        (d / "model-00002-of-00002.safetensors").write_text("x")
+        return d
+    monkeypatch.setattr(mm, "snapshot_download", fake)
+    assert mm.ensure_downloaded("WeMM-Video-2B") == d
+    assert len(calls) == 2
+    assert calls[1]["endpoint"] == mm.HF_MIRROR_ENDPOINT
+
+def test_no_retry_when_first_download_completes(omni, monkeypatch):
+    d = omni / "WeMM-Video-2B"; d.mkdir(parents=True)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    calls = []
+    def fake(**kw):
+        calls.append(kw)
+        _complete_bf16(d)
+        return d
+    monkeypatch.setattr(mm, "snapshot_download", fake)
+    assert mm.ensure_downloaded("WeMM-Video-2B") == d
+    assert len(calls) == 1

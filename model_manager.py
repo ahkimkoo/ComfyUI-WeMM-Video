@@ -1,10 +1,18 @@
 """Model registry, path resolution, and auto-download for WeMM-Video models."""
 
 import json
+import logging
 import os
 from pathlib import Path
 
 from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+
+logger = logging.getLogger(__name__)
+
+# Public Hugging Face mirror, used as a one-shot fallback when the default
+# endpoint is unreachable (huggingface.co is blocked from some networks).
+HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 
 MODELS: dict[str, dict] = {
     "WeMM-Video-2B": {"repo_id": "tencent/WeMM-Video-2B", "kind": "bf16"},
@@ -85,6 +93,52 @@ def is_downloaded(name: str) -> bool:
     return all((d / f).is_file() for f in REQUIRED_GGUF_FILES)
 
 
+def _offline_mode() -> bool:
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _mirror_fallback_available() -> bool:
+    """Whether one retry against hf-mirror.com makes sense.
+
+    Only when the library default endpoint (huggingface.co) is in use: an
+    explicitly configured HF_ENDPOINT (the mirror itself, a corporate proxy)
+    or HF_HUB_OFFLINE is respected as-is.
+    """
+    if os.environ.get("HF_ENDPOINT") or _offline_mode():
+        return False
+    try:
+        from huggingface_hub import constants as hf_constants
+        default_endpoint = str(getattr(hf_constants, "ENDPOINT", ""))
+    except ImportError:
+        default_endpoint = ""
+    return HF_MIRROR_ENDPOINT not in default_endpoint
+
+
+def _snapshot_download_fallback(kwargs: dict, verify) -> None:
+    """snapshot_download with one automatic retry against hf-mirror.com.
+
+    huggingface.co is unreachable from some networks. Hub then either raises
+    LocalEntryNotFoundError (nothing cached to fall back to) or — when
+    local_dir already exists — silently returns the stale partial directory
+    without raising. Both cases retry once against the public mirror.
+    """
+    try:
+        snapshot_download(**kwargs)
+    except LocalEntryNotFoundError:
+        if not _mirror_fallback_available():
+            raise
+        logger.warning("[WeMM-Video] default endpoint unreachable; "
+                       "retrying via %s", HF_MIRROR_ENDPOINT)
+        snapshot_download(endpoint=HF_MIRROR_ENDPOINT, **kwargs)
+        return
+    if not verify():
+        if not _mirror_fallback_available():
+            return
+        logger.warning("[WeMM-Video] incomplete download from default "
+                       "endpoint; retrying via %s", HF_MIRROR_ENDPOINT)
+        snapshot_download(endpoint=HF_MIRROR_ENDPOINT, **kwargs)
+
+
 def ensure_downloaded(name: str) -> Path:
     d = model_dir(name)
     info = get_model_info(name)
@@ -92,7 +146,7 @@ def ensure_downloaded(name: str) -> Path:
         kwargs = {"repo_id": info["repo_id"], "local_dir": d}
         if info["kind"] == "gguf":
             kwargs["allow_patterns"] = ["*.gguf"]
-        snapshot_download(**kwargs)
+        _snapshot_download_fallback(kwargs, lambda: is_downloaded(name))
     if not is_downloaded(name):
         missing = (_bf16_missing_files(d) if info["kind"] == "bf16"
                    else [f for f in REQUIRED_GGUF_FILES if not (d / f).is_file()])
